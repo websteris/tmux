@@ -1,0 +1,1332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: webster <webster@webster.is>
+Date: Fri, 25 Dec 2026 04:25:27 -0700
+Subject: [PATCH] Add overlay-image to draw a PNG, GIF or SIXEL image over the
+ client.
+
+---
+ Makefile.am         |   3 +-
+ cmd-overlay-image.c | 207 +++++++++++++++++++
+ cmd.c               |   6 +
+ configure.ac        |  30 ++-
+ file.c              |   2 +-
+ image-load.c        | 487 ++++++++++++++++++++++++++++++++++++++++++++
+ image-overlay.c     | 199 ++++++++++++++++++
+ screen-redraw.c     |   1 +
+ server-client.c     |   9 +
+ tmux.1              |  35 ++++
+ tmux.h              |  22 ++
+ tty.c               |  54 ++++-
+ 12 files changed, 1042 insertions(+), 13 deletions(-)
+ create mode 100644 cmd-overlay-image.c
+ create mode 100644 image-load.c
+ create mode 100644 image-overlay.c
+
+diff --git a/Makefile.am b/Makefile.am
+index 60770fd..b82c818 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -249,7 +249,8 @@ endif
+ 
+ # Enable sixel support.
+ if ENABLE_SIXEL
+-dist_tmux_SOURCES += image.c image-sixel.c
++dist_tmux_SOURCES += image.c image-sixel.c image-overlay.c image-load.c \
++	cmd-overlay-image.c
+ endif
+ 
+ # Add bits for fuzzing if enabled.
+diff --git a/cmd-overlay-image.c b/cmd-overlay-image.c
+new file mode 100644
+index 0000000..4961bbb
+--- /dev/null
++++ b/cmd-overlay-image.c
+@@ -0,0 +1,207 @@
++/* $OpenBSD$ */
++
++/*
++ * Copyright (c) 2024 Thomas Adam <thomas@xteddy.org>
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
++ * IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
++ * OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++#include <sys/types.h>
++#include <sys/stat.h>
++
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++#include <strings.h>
++
++#include "tmux.h"
++
++/*
++ * Draw an image over the client, outside any pane.
++ */
++
++#define OVERLAY_IMAGE_MAX_FILE (64 * 1024 * 1024)
++
++static enum cmd_retval	cmd_overlay_image_exec(struct cmd *,
++			    struct cmdq_item *);
++
++const struct cmd_entry cmd_overlay_image_entry = {
++	.name = "overlay-image",
++	.alias = "overlayimage",
++
++	.args = { "H:t:W:", 1, 4, NULL },
++	.usage = "[-H rows] [-W columns] " CMD_TARGET_CLIENT_USAGE
++		 " set|animate x y file | clear",
++
++	.flags = CMD_AFTERHOOK|CMD_CLIENT_TFLAG,
++	.exec = cmd_overlay_image_exec
++};
++
++/* Load a file that already contains sixel data. */
++static struct sixel_image *
++cmd_overlay_image_load_sixel(const char *path, size_t size, u_int xpixel,
++    u_int ypixel, const char **cause)
++{
++	struct sixel_image	*si = NULL;
++	FILE			*f;
++	char			*buf, *cp, *end;
++	u_int			 p2 = 0, field = 0, n = 0;
++
++	if ((f = fopen(path, "rb")) == NULL) {
++		*cause = strerror(errno);
++		return (NULL);
++	}
++	buf = xmalloc(size + 1);
++	size = fread(buf, 1, size, f);
++	fclose(f);
++
++	/*
++	 * The parser wants data from the q of ESC P P1 ; P2 ; P3 q up to the
++	 * closing ESC \. P2 of 1 leaves pixels that are not set transparent.
++	 */
++	cp = buf;
++	end = buf + size;
++	if (size >= 2 && cp[0] == '\033' && cp[1] == 'P') {
++		for (cp += 2; cp != end && *cp != 'q'; cp++) {
++			if (*cp >= '0' && *cp <= '9' && n < 1000)
++				n = n * 10 + (*cp - '0');
++			else if (*cp == ';') {
++				if (field++ == 1)
++					p2 = n;
++				n = 0;
++			}
++		}
++		if (field == 1)
++			p2 = n;
++	}
++	while (end != cp && (end[-1] == '\n' || end[-1] == '\r'))
++		end--;
++	if (end - cp >= 2 && end[-2] == '\033' && end[-1] == '\\')
++		end -= 2;
++	if (cp != end)
++		si = sixel_parse(cp, end - cp, p2, xpixel, ypixel);
++	free(buf);
++	if (si == NULL)
++		*cause = "not a valid sixel image";
++	return (si);
++}
++
++static enum cmd_retval
++cmd_overlay_image_exec(struct cmd *self, struct cmdq_item *item)
++{
++	struct args		 *args = cmd_get_args(self);
++	struct client		 *tc = cmdq_get_target_client(item);
++	const char		 *action = args_string(args, 0), *ext;
++	const char		 *cause = NULL;
++	char			 *path, *error;
++	struct stat		  sb;
++	struct sixel_image	**frames = NULL, *si;
++	u_int			 *delays = NULL, nframes = 0;
++	u_int			  x, y, cols = 0, rows = 0, xpixel, ypixel;
++
++	if (strcmp(action, "clear") == 0) {
++		if (args_count(args) != 1) {
++			cmdq_error(item, "too many arguments");
++			return (CMD_RETURN_ERROR);
++		}
++		image_overlay_clear(tc);
++		return (CMD_RETURN_NORMAL);
++	}
++	if (strcmp(action, "set") != 0 && strcmp(action, "animate") != 0) {
++		cmdq_error(item, "unknown action: %s", action);
++		return (CMD_RETURN_ERROR);
++	}
++	if (args_count(args) != 4) {
++		cmdq_error(item, "%s needs x, y and file", action);
++		return (CMD_RETURN_ERROR);
++	}
++	if ((tc->flags & CLIENT_CONTROL) || tc->tty.term == NULL ||
++	    ((~tc->tty.term->flags & TERM_SIXEL) &&
++	    !tty_term_has(tc->tty.term, TTYC_SXL))) {
++		cmdq_error(item, "terminal does not support sixel");
++		return (CMD_RETURN_ERROR);
++	}
++
++	x = strtonum(args_string(args, 1), 0, USHRT_MAX, &cause);
++	if (cause != NULL) {
++		cmdq_error(item, "x %s", cause);
++		return (CMD_RETURN_ERROR);
++	}
++	y = strtonum(args_string(args, 2), 0, USHRT_MAX, &cause);
++	if (cause != NULL) {
++		cmdq_error(item, "y %s", cause);
++		return (CMD_RETURN_ERROR);
++	}
++	if (args_has(args, 'W')) {
++		cols = args_strtonum(args, 'W', 1, USHRT_MAX, &error);
++		if (error != NULL) {
++			cmdq_error(item, "width %s", error);
++			free(error);
++			return (CMD_RETURN_ERROR);
++		}
++	}
++	if (args_has(args, 'H')) {
++		rows = args_strtonum(args, 'H', 1, USHRT_MAX, &error);
++		if (error != NULL) {
++			cmdq_error(item, "height %s", error);
++			free(error);
++			return (CMD_RETURN_ERROR);
++		}
++	}
++
++	path = file_get_path(cmdq_get_client(item), args_string(args, 3));
++	if (stat(path, &sb) != 0) {
++		cause = strerror(errno);
++		goto out;
++	}
++	if (!S_ISREG(sb.st_mode)) {
++		cause = "not a regular file";
++		goto out;
++	}
++	if (sb.st_size > OVERLAY_IMAGE_MAX_FILE) {
++		cause = "file too large";
++		goto out;
++	}
++
++	image_overlay_cell_size(tc, &xpixel, &ypixel);
++	ext = strrchr(path, '.');
++	if (strcmp(action, "animate") == 0) {
++		nframes = image_load_gif(path, cols, rows, xpixel, ypixel,
++		    &frames, &delays, &cause);
++		if (nframes == 0)
++			goto out;
++	} else {
++		if (ext != NULL && strcasecmp(ext, ".png") == 0) {
++			si = image_load_png(path, cols, rows, xpixel, ypixel,
++			    &cause);
++		} else if (cols != 0 || rows != 0) {
++			cause = "sixel files cannot be resized";
++			goto out;
++		} else {
++			si = cmd_overlay_image_load_sixel(path, sb.st_size,
++			    xpixel, ypixel, &cause);
++		}
++		if (si == NULL)
++			goto out;
++		nframes = 1;
++		frames = xcalloc(1, sizeof *frames);
++		frames[0] = si;
++	}
++	image_overlay_set(tc, frames, delays, nframes, x, y);
++
++out:
++	if (nframes == 0)
++		cmdq_error(item, "%s: %s", path, cause);
++	free(path);
++	return (nframes == 0 ? CMD_RETURN_ERROR : CMD_RETURN_NORMAL);
++}
+diff --git a/cmd.c b/cmd.c
+index 64fc0bb..b91812b 100644
+--- a/cmd.c
++++ b/cmd.c
+@@ -76,6 +76,9 @@ extern const struct cmd_entry cmd_new_session_entry;
+ extern const struct cmd_entry cmd_new_window_entry;
+ extern const struct cmd_entry cmd_next_layout_entry;
+ extern const struct cmd_entry cmd_next_window_entry;
++#ifdef ENABLE_SIXEL
++extern const struct cmd_entry cmd_overlay_image_entry;
++#endif
+ extern const struct cmd_entry cmd_paste_buffer_entry;
+ extern const struct cmd_entry cmd_pipe_pane_entry;
+ extern const struct cmd_entry cmd_previous_layout_entry;
+@@ -170,6 +173,9 @@ const struct cmd_entry *cmd_table[] = {
+ 	&cmd_new_window_entry,
+ 	&cmd_next_layout_entry,
+ 	&cmd_next_window_entry,
++#ifdef ENABLE_SIXEL
++	&cmd_overlay_image_entry,
++#endif
+ 	&cmd_paste_buffer_entry,
+ 	&cmd_pipe_pane_entry,
+ 	&cmd_previous_layout_entry,
+diff --git a/configure.ac b/configure.ac
+index 0dfa1a6..8114cba 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -537,6 +537,34 @@ AC_ARG_ENABLE(
+ )
+ if test "x$enable_sixel" = xyes; then
+ 	AC_DEFINE(ENABLE_SIXEL)
++
++	# overlay-image reads PNG with libpng and GIF with giflib.
++	PKG_CHECK_MODULES(
++		LIBPNG,
++		libpng,
++		[
++			AM_CPPFLAGS="$LIBPNG_CFLAGS $AM_CPPFLAGS"
++			CPPFLAGS="$AM_CPPFLAGS $SAVED_CPPFLAGS"
++			LIBS="$LIBPNG_LIBS $LIBS"
++			AC_DEFINE(HAVE_LIBPNG)
++			found_libpng=yes
++		],
++		found_libpng=no
++	)
++	AC_CHECK_HEADER(
++		gif_lib.h,
++		[AC_CHECK_LIB(
++			gif,
++			DGifSavedExtensionToGCB,
++			found_giflib=yes,
++			found_giflib=no
++		)],
++		found_giflib=no
++	)
++	if test "x$found_giflib" = xyes; then
++		AC_DEFINE(HAVE_GIFLIB)
++		LIBS="-lgif $LIBS"
++	fi
+ fi
+ AM_CONDITIONAL(ENABLE_SIXEL, [test "x$enable_sixel" = xyes])
+ 
+@@ -1138,7 +1166,7 @@ else
+ 	AC_MSG_NOTICE([ASAN: off])
+ fi
+ if test "x$enable_sixel" = xyes; then
+-	AC_MSG_NOTICE([SIXEL: on])
++	AC_MSG_NOTICE([SIXEL: on (PNG: $found_libpng, GIF: $found_giflib)])
+ else
+ 	AC_MSG_NOTICE([SIXEL: off])
+ fi
+diff --git a/file.c b/file.c
+index dce8d0f..2fa913b 100644
+--- a/file.c
++++ b/file.c
+@@ -38,7 +38,7 @@ static int	file_next_stream = 3;
+ RB_GENERATE(client_files, client_file, entry, file_cmp);
+ 
+ /* Get path for file, either as given or from working directory. */
+-static char *
++char *
+ file_get_path(struct client *c, const char *file)
+ {
+ 	const char	*home;
+diff --git a/image-load.c b/image-load.c
+new file mode 100644
+index 0000000..7ac2363
+--- /dev/null
++++ b/image-load.c
+@@ -0,0 +1,487 @@
++/* $OpenBSD$ */
++
++/*
++ * Copyright (c) 2024 Thomas Adam <thomas@xteddy.org>
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
++ * IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
++ * OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++#include <sys/types.h>
++
++#include <errno.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef HAVE_GIFLIB
++#include <gif_lib.h>
++#endif
++#ifdef HAVE_LIBPNG
++#include <png.h>
++#endif
++
++#include "tmux.h"
++
++/*
++ * Load PNG and GIF files as sixel images. Decoding happens in the server, so
++ * sizes are limited.
++ */
++
++#if defined(HAVE_GIFLIB) || defined(HAVE_LIBPNG)
++
++#define IMAGE_MAX_SIDE 8192
++#define IMAGE_MAX_PIXELS (16 * 1024 * 1024)
++#define IMAGE_MAX_COLOURS 255
++#define IMAGE_HASH_SIZE 1024
++
++struct image_palette {
++	u_int	shift;			/* low bits dropped from colours */
++	u_int	n;
++	u_int	colours[IMAGE_MAX_COLOURS];
++	struct {
++		u_int	key;
++		u_int	index;		/* plus one, zero is empty */
++	} hash[IMAGE_HASH_SIZE];
++};
++
++struct image_buffer {
++	char	*data;
++	size_t	 used;
++	size_t	 size;
++};
++
++static void
++image_add(struct image_buffer *ib, const char *data, size_t len)
++{
++	while (ib->used + len > ib->size) {
++		ib->data = xreallocarray(ib->data, 2, ib->size);
++		ib->size *= 2;
++	}
++	memcpy(ib->data + ib->used, data, len);
++	ib->used += len;
++}
++
++static void
++image_add_run(struct image_buffer *ib, char ch, u_int n)
++{
++	char	tmp[32];
++	int	len;
++
++	if (n > 3) {
++		len = xsnprintf(tmp, sizeof tmp, "!%u%c", n, ch);
++		image_add(ib, tmp, len);
++	} else {
++		while (n-- > 0)
++			image_add(ib, &ch, 1);
++	}
++}
++
++/* Find colour, adding it if new. Returns zero if there is no more room. */
++static u_int
++image_colour(struct image_palette *ip, const u_char *p)
++{
++	u_int	s = ip->shift, key, h;
++
++	key = ((u_int)(p[0] >> s) << 16)|((p[1] >> s) << 8)|(p[2] >> s);
++	h = (key * 2654435761U) >> 22;
++	while (ip->hash[h].index != 0) {
++		if (ip->hash[h].key == key)
++			return (ip->hash[h].index);
++		h = (h + 1) % IMAGE_HASH_SIZE;
++	}
++	if (ip->n == IMAGE_MAX_COLOURS)
++		return (0);
++	ip->colours[ip->n++] = key;
++	ip->hash[h].key = key;
++	ip->hash[h].index = ip->n;
++	return (ip->n);
++}
++
++/* Convert a colour component to the sixel range of 0 to 100. */
++static u_int
++image_percent(u_int v, u_int shift)
++{
++	return ((v * 100 + (0xff >> shift) / 2) / (0xff >> shift));
++}
++
++/*
++ * Convert RGBA to a sixel image. Pixels less than half opaque are transparent.
++ * If there are too many colours, use fewer bits for each until they fit.
++ */
++static struct sixel_image *
++image_from_rgba(const u_char *rgba, u_int w, u_int h, u_int xpixel,
++    u_int ypixel)
++{
++	struct image_palette	 ip;
++	struct image_buffer	 ib;
++	struct sixel_image	*si;
++	u_char			*map, seen[IMAGE_MAX_COLOURS + 1];
++	size_t			 i, n = (size_t)w * h;
++	u_int			 c, x, y, k, rows, run;
++	char			 tmp[64], ch, last;
++	int			 len;
++
++	map = xcalloc(n, 1);
++	memset(&ip, 0, sizeof ip);
++	for (i = 0; i < n; i++) {
++		if (rgba[i * 4 + 3] < 128)
++			continue;
++		c = image_colour(&ip, &rgba[i * 4]);
++		if (c == 0) {
++			k = ip.shift + 1;
++			memset(&ip, 0, sizeof ip);
++			ip.shift = k;
++			memset(map, 0, n);
++			i = (size_t)-1;
++			continue;
++		}
++		map[i] = c;
++	}
++
++	ib.used = 0;
++	ib.size = 65536;
++	ib.data = xmalloc(ib.size);
++
++	len = xsnprintf(tmp, sizeof tmp, "q\"1;1;%u;%u", w, h);
++	image_add(&ib, tmp, len);
++	for (c = 0; c < ip.n; c++) {
++		len = xsnprintf(tmp, sizeof tmp, "#%u;2;%u;%u;%u", c,
++		    image_percent(ip.colours[c] >> 16, ip.shift),
++		    image_percent((ip.colours[c] >> 8) & 0xff, ip.shift),
++		    image_percent(ip.colours[c] & 0xff, ip.shift));
++		image_add(&ib, tmp, len);
++	}
++	if (ip.n == 0) {
++		/* Nothing visible, but a frame like this must still exist. */
++		image_add(&ib, "#0;2;0;0;0", 10);
++	}
++
++	for (y = 0; y < h; y += 6) {
++		rows = (h - y < 6) ? h - y : 6;
++		memset(seen, 0, sizeof seen);
++		for (i = (size_t)y * w; i < (size_t)(y + rows) * w; i++)
++			seen[map[i]] = 1;
++		for (c = 1; c <= ip.n; c++) {
++			if (!seen[c])
++				continue;
++			len = xsnprintf(tmp, sizeof tmp, "#%u", c - 1);
++			image_add(&ib, tmp, len);
++			run = 0;
++			last = 0;
++			for (x = 0; x < w; x++) {
++				ch = 0;
++				for (k = 0; k < rows; k++) {
++					if (map[(size_t)(y + k) * w + x] == c)
++						ch |= 1 << k;
++				}
++				ch += 0x3f;
++				if (run != 0 && ch != last) {
++					image_add_run(&ib, last, run);
++					run = 0;
++				}
++				last = ch;
++				run++;
++			}
++			image_add_run(&ib, last, run);
++			image_add(&ib, "$", 1);
++		}
++		if (ip.n == 0)
++			image_add_run(&ib, '?', w);
++		image_add(&ib, "-", 1);
++	}
++	free(map);
++
++	si = sixel_parse(ib.data, ib.used, 1, xpixel, ypixel);
++	free(ib.data);
++	return (si);
++}
++
++/*
++ * Work out size in pixels from the size asked for in cells. If only one is
++ * given, keep the shape of the image.
++ */
++static int
++image_target_size(u_int w, u_int h, u_int cols, u_int rows, u_int xpixel,
++    u_int ypixel, u_int *tw, u_int *th)
++{
++	uint64_t	nw = (uint64_t)cols * xpixel;
++	uint64_t	nh = (uint64_t)rows * ypixel;
++
++	if (cols == 0 && rows == 0) {
++		nw = w;
++		nh = h;
++	} else if (cols == 0)
++		nw = nh * w / h;
++	else if (rows == 0)
++		nh = nw * h / w;
++	if (nw == 0)
++		nw = 1;
++	if (nh == 0)
++		nh = 1;
++	if (nw > IMAGE_MAX_SIDE || nh > IMAGE_MAX_SIDE ||
++	    nw * nh > IMAGE_MAX_PIXELS)
++		return (-1);
++	*tw = nw;
++	*th = nh;
++	return (0);
++}
++
++static struct sixel_image *
++image_from_scaled_rgba(const u_char *rgba, u_int w, u_int h, u_int tw,
++    u_int th, u_int xpixel, u_int ypixel)
++{
++	struct sixel_image	*si;
++	u_char			*new;
++	u_int			 x, y;
++	size_t			 from;
++
++	if (tw == w && th == h)
++		return (image_from_rgba(rgba, w, h, xpixel, ypixel));
++
++	new = xreallocarray(NULL, (size_t)tw * th, 4);
++	for (y = 0; y < th; y++) {
++		for (x = 0; x < tw; x++) {
++			from = (size_t)((uint64_t)y * h / th) * w +
++			    (uint64_t)x * w / tw;
++			memcpy(new + ((size_t)y * tw + x) * 4, rgba + from * 4,
++			    4);
++		}
++	}
++	si = image_from_rgba(new, tw, th, xpixel, ypixel);
++	free(new);
++	return (si);
++}
++#endif
++
++#ifdef HAVE_LIBPNG
++struct sixel_image *
++image_load_png(const char *path, u_int cols, u_int rows, u_int xpixel,
++    u_int ypixel, const char **cause)
++{
++	FILE			 *f;
++	png_structp		  png;
++	png_infop		  info = NULL;
++	u_char			 *volatile rgba = NULL;
++	png_bytep		 *volatile lines = NULL;
++	struct sixel_image	 *si;
++	u_int			  w, h, tw, th, y;
++
++	if ((f = fopen(path, "rb")) == NULL) {
++		*cause = strerror(errno);
++		return (NULL);
++	}
++	*cause = "not a valid PNG file";
++
++	png = png_create_read_struct(PNG_LIBPNG_VER_STRING, NULL, NULL, NULL);
++	if (png == NULL)
++		fatalx("png_create_read_struct failed");
++	info = png_create_info_struct(png);
++	if (info == NULL)
++		fatalx("png_create_info_struct failed");
++	if (setjmp(png_jmpbuf(png)))
++		goto fail;
++
++	png_init_io(png, f);
++	png_set_user_limits(png, IMAGE_MAX_SIDE, IMAGE_MAX_SIDE);
++	png_read_info(png, info);
++	w = png_get_image_width(png, info);
++	h = png_get_image_height(png, info);
++	if ((uint64_t)w * h > IMAGE_MAX_PIXELS ||
++	    image_target_size(w, h, cols, rows, xpixel, ypixel, &tw,
++	    &th) != 0) {
++		*cause = "image too large";
++		goto fail;
++	}
++
++	/* Whatever it is, ask for 8-bit RGBA. */
++	png_set_expand(png);
++	png_set_strip_16(png);
++	png_set_gray_to_rgb(png);
++	png_set_add_alpha(png, 0xff, PNG_FILLER_AFTER);
++	png_set_interlace_handling(png);
++	png_read_update_info(png, info);
++	if (png_get_rowbytes(png, info) != (size_t)w * 4)
++		goto fail;
++
++	rgba = xcalloc((size_t)w * h, 4);
++	lines = xcalloc(h, sizeof *lines);
++	for (y = 0; y < h; y++)
++		lines[y] = rgba + (size_t)y * w * 4;
++	png_read_image(png, lines);
++	png_destroy_read_struct(&png, &info, NULL);
++	fclose(f);
++	free(lines);
++
++	si = image_from_scaled_rgba(rgba, w, h, tw, th, xpixel, ypixel);
++	free(rgba);
++	if (si == NULL)
++		*cause = "image could not be converted";
++	return (si);
++
++fail:
++	png_destroy_read_struct(&png, &info, NULL);
++	fclose(f);
++	free(lines);
++	free(rgba);
++	return (NULL);
++}
++#else
++struct sixel_image *
++image_load_png(__unused const char *path, __unused u_int cols,
++    __unused u_int rows, __unused u_int xpixel, __unused u_int ypixel,
++    const char **cause)
++{
++	*cause = "tmux was built without libpng";
++	return (NULL);
++}
++#endif
++
++#ifdef HAVE_GIFLIB
++/* Copy one frame onto the canvas. */
++static void
++image_draw_gif_frame(const GifFileType *gif, const SavedImage *im, int clear,
++    int transparent, u_char *canvas)
++{
++	const GifImageDesc	*id = &im->ImageDesc;
++	const ColorMapObject	*map = id->ColorMap;
++	const GifColorType	*gc;
++	u_char			*p;
++	int			 x, y, c;
++
++	if (map == NULL)
++		map = gif->SColorMap;
++	if (im->RasterBits == NULL || map == NULL)
++		return;
++	for (y = 0; y < id->Height && id->Top + y < gif->SHeight; y++) {
++		for (x = 0; x < id->Width && id->Left + x < gif->SWidth; x++) {
++			p = canvas + ((size_t)(id->Top + y) * gif->SWidth +
++			    id->Left + x) * 4;
++			if (clear) {
++				memset(p, 0, 4);
++				continue;
++			}
++			c = im->RasterBits[(size_t)y * id->Width + x];
++			if (c == transparent || c >= map->ColorCount)
++				continue;
++			gc = &map->Colors[c];
++			p[0] = gc->Red;
++			p[1] = gc->Green;
++			p[2] = gc->Blue;
++			p[3] = 0xff;
++		}
++	}
++}
++
++u_int
++image_load_gif(const char *path, u_int cols, u_int rows, u_int xpixel,
++    u_int ypixel, struct sixel_image ***framesp, u_int **delaysp,
++    const char **cause)
++{
++	GifFileType		 *gif;
++	GraphicsControlBlock	  gcb;
++	struct sixel_image	**frames = NULL;
++	u_int			 *delays = NULL, n = 0, i, tw, th;
++	u_char			 *canvas = NULL, *saved = NULL;
++	size_t			  size;
++	int			  error;
++
++	if ((gif = DGifOpenFileName(path, &error)) == NULL) {
++		*cause = "not a valid GIF file";
++		return (0);
++	}
++	if (gif->SWidth <= 0 || gif->SHeight <= 0) {
++		*cause = "not a valid GIF file";
++		goto out;
++	}
++	if (gif->SWidth > IMAGE_MAX_SIDE || gif->SHeight > IMAGE_MAX_SIDE ||
++	    (uint64_t)gif->SWidth * gif->SHeight > IMAGE_MAX_PIXELS ||
++	    image_target_size(gif->SWidth, gif->SHeight, cols, rows, xpixel,
++	    ypixel, &tw, &th) != 0) {
++		*cause = "image too large";
++		goto out;
++	}
++	if (DGifSlurp(gif) != GIF_OK || gif->ImageCount <= 0) {
++		*cause = "not a valid GIF file";
++		goto out;
++	}
++	if ((uint64_t)tw * th * gif->ImageCount > IMAGE_MAX_PIXELS * 2 ||
++	    (uint64_t)gif->SWidth * gif->SHeight * gif->ImageCount >
++	    (uint64_t)IMAGE_MAX_PIXELS * 16) {
++		*cause = "animation too large";
++		goto out;
++	}
++
++	frames = xcalloc(gif->ImageCount, sizeof *frames);
++	delays = xcalloc(gif->ImageCount, sizeof *delays);
++	size = (size_t)gif->SWidth * gif->SHeight * 4;
++	canvas = xcalloc(1, size);
++	saved = xcalloc(1, size);
++
++	for (i = 0; i < (u_int)gif->ImageCount; i++) {
++		if (DGifSavedExtensionToGCB(gif, i, &gcb) != GIF_OK) {
++			gcb.DisposalMode = DISPOSAL_UNSPECIFIED;
++			gcb.DelayTime = 0;
++			gcb.TransparentColor = NO_TRANSPARENT_COLOR;
++		}
++
++		/* As browsers do, treat a delay of 0 or 1 as not given. */
++		if (gcb.DelayTime < 2)
++			gcb.DelayTime = 10;
++		delays[i] = gcb.DelayTime * 10;
++
++		if (gcb.DisposalMode == DISPOSE_PREVIOUS)
++			memcpy(saved, canvas, size);
++		image_draw_gif_frame(gif, &gif->SavedImages[i], 0,
++		    gcb.TransparentColor, canvas);
++
++		frames[i] = image_from_scaled_rgba(canvas, gif->SWidth,
++		    gif->SHeight, tw, th, xpixel, ypixel);
++		if (frames[i] == NULL) {
++			*cause = "image could not be converted";
++			while (i-- > 0)
++				sixel_free(frames[i]);
++			goto out;
++		}
++
++		if (gcb.DisposalMode == DISPOSE_PREVIOUS)
++			memcpy(canvas, saved, size);
++		else if (gcb.DisposalMode == DISPOSE_BACKGROUND) {
++			image_draw_gif_frame(gif, &gif->SavedImages[i], 1,
++			    NO_TRANSPARENT_COLOR, canvas);
++		}
++	}
++	n = gif->ImageCount;
++
++out:
++	DGifCloseFile(gif, &error);
++	free(canvas);
++	free(saved);
++	if (n == 0) {
++		free(frames);
++		free(delays);
++		return (0);
++	}
++	*framesp = frames;
++	*delaysp = delays;
++	return (n);
++}
++#else
++u_int
++image_load_gif(__unused const char *path, __unused u_int cols,
++    __unused u_int rows, __unused u_int xpixel, __unused u_int ypixel,
++    __unused struct sixel_image ***framesp, __unused u_int **delaysp,
++    const char **cause)
++{
++	*cause = "tmux was built without giflib";
++	return (0);
++}
++#endif
+diff --git a/image-overlay.c b/image-overlay.c
+new file mode 100644
+index 0000000..048d3f6
+--- /dev/null
++++ b/image-overlay.c
+@@ -0,0 +1,199 @@
++/* $OpenBSD$ */
++
++/*
++ * Copyright (c) 2024 Thomas Adam <thomas@xteddy.org>
++ *
++ * Permission to use, copy, modify, and distribute this software for any
++ * purpose with or without fee is hereby granted, provided that the above
++ * copyright notice and this permission notice appear in all copies.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++ * WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++ * MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ * ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++ * WHATSOEVER RESULTING FROM LOSS OF MIND, USE, DATA OR PROFITS, WHETHER
++ * IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING
++ * OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
++ */
++
++#include <sys/types.h>
++
++#include <stdlib.h>
++#include <string.h>
++
++#include "tmux.h"
++
++/*
++ * Image drawn over the whole client at a fixed cell position, outside any pane.
++ * Anything written underneath marks it dirty and it is drawn again before the
++ * synchronized update ends, see server_client_reset_state.
++ */
++
++struct image_overlay {
++	struct client		 *c;
++	u_int			  x;
++	u_int			  y;
++	int			  dirty;
++
++	struct sixel_image	**frames;
++	u_int			 *delays;	/* milliseconds */
++	u_int			  nframes;
++	u_int			  frame;
++	struct event		  timer;
++
++	/* Current frame, encoded for this position and terminal size. */
++	char			 *data;
++	size_t			  size;
++	u_int			  sx;
++	u_int			  sy;
++	u_int			  xpixel;
++	u_int			  ypixel;
++};
++
++static void
++image_overlay_start_timer(struct image_overlay *io)
++{
++	struct timeval	tv;
++	u_int		delay = io->delays[io->frame];
++
++	tv.tv_sec = delay / 1000;
++	tv.tv_usec = (delay % 1000) * 1000L;
++	evtimer_add(&io->timer, &tv);
++}
++
++static void
++image_overlay_timer(__unused int fd, __unused short events, void *data)
++{
++	struct image_overlay	*io = data;
++
++	/* Draw a frame before moving to the next, or slow clients see none. */
++	if (!io->dirty) {
++		io->frame = (io->frame + 1) % io->nframes;
++		free(io->data);
++		io->data = NULL;
++
++		/* What was under the last frame may now show through. */
++		io->dirty = 1;
++		server_redraw_client(io->c);
++	}
++	image_overlay_start_timer(io);
++}
++
++/* Set overlay, takes ownership of frames and delays. */
++void
++image_overlay_set(struct client *c, struct sixel_image **frames, u_int *delays,
++    u_int nframes, u_int x, u_int y)
++{
++	struct image_overlay	*io;
++
++	image_overlay_clear(c);
++
++	io = c->image_overlay = xcalloc(1, sizeof *io);
++	io->c = c;
++	io->x = x;
++	io->y = y;
++	io->dirty = 1;
++	io->frames = frames;
++	io->delays = delays;
++	io->nframes = nframes;
++
++	evtimer_set(&io->timer, image_overlay_timer, io);
++	if (nframes > 1)
++		image_overlay_start_timer(io);
++	server_redraw_client(c);
++}
++
++void
++image_overlay_clear(struct client *c)
++{
++	struct image_overlay	*io = c->image_overlay;
++	u_int			 i;
++
++	if (io == NULL)
++		return;
++	c->image_overlay = NULL;
++
++	evtimer_del(&io->timer);
++	for (i = 0; i < io->nframes; i++)
++		sixel_free(io->frames[i]);
++	free(io->frames);
++	free(io->delays);
++	free(io->data);
++	free(io);
++	server_redraw_client(c);
++}
++
++/*
++ * Something is about to be drawn in this area of the client, in cells. If the
++ * overlay is there, hold the terminal until it has been drawn again.
++ */
++void
++image_overlay_touch(struct client *c, int x, int y, u_int sx, u_int sy)
++{
++	struct image_overlay	*io = c->image_overlay;
++	u_int			 ix, iy;
++
++	if (io == NULL)
++		return;
++	sixel_size_in_cells(io->frames[io->frame], &ix, &iy);
++	if (x < (int)(io->x + ix) && x + (int)sx > (int)io->x &&
++	    y < (int)(io->y + iy) && y + (int)sy > (int)io->y) {
++		io->dirty = 1;
++		tty_sync_start(&c->tty);
++	}
++}
++
++/* Draw the overlay if needed. */
++void
++image_overlay_draw(struct client *c)
++{
++	struct image_overlay	*io = c->image_overlay;
++	struct tty		*tty = &c->tty;
++	struct sixel_image	*si, *new;
++	u_int			 sx, sy, xpixel, ypixel;
++
++	if (io == NULL || !io->dirty)
++		return;
++	io->dirty = 0;
++
++	if (io->x >= tty->sx || io->y >= tty->sy)
++		return;
++	si = io->frames[io->frame];
++	sixel_size_in_cells(si, &sx, &sy);
++	if (sx > tty->sx - io->x)
++		sx = tty->sx - io->x;
++	if (sy > tty->sy - io->y)
++		sy = tty->sy - io->y;
++	image_overlay_cell_size(c, &xpixel, &ypixel);
++
++	if (io->data == NULL || io->sx != sx || io->sy != sy ||
++	    io->xpixel != xpixel || io->ypixel != ypixel) {
++		free(io->data);
++		io->data = NULL;
++
++		new = sixel_scale(si, xpixel, ypixel, 0, 0, sx, sy, 0);
++		if (new == NULL)
++			return;
++		io->data = sixel_print(new, si, &io->size);
++		sixel_free(new);
++
++		io->sx = sx;
++		io->sy = sy;
++		io->xpixel = xpixel;
++		io->ypixel = ypixel;
++	}
++	if (io->data != NULL)
++		tty_draw_overlay_image(tty, io->data, io->size, io->x, io->y);
++}
++
++/* Get cell size, with a guess if the terminal has not told us. */
++void
++image_overlay_cell_size(struct client *c, u_int *xpixel, u_int *ypixel)
++{
++	*xpixel = c->tty.xpixel;
++	*ypixel = c->tty.ypixel;
++	if (*xpixel == 0 || *ypixel == 0) {
++		*xpixel = 8;
++		*ypixel = 16;
++	}
++}
+diff --git a/screen-redraw.c b/screen-redraw.c
+index 3fb612a..0c4b232 100644
+--- a/screen-redraw.c
++++ b/screen-redraw.c
+@@ -1822,6 +1822,7 @@ redraw_draw(struct client *c, struct window_pane *wp, int flags)
+ 		TAILQ_FOREACH(loop, &scene->w->panes, entry)
+ 			tty_draw_images(c, loop);
+ 	}
++	image_overlay_touch(c, 0, 0, tty->sx, tty->sy);
+ #endif
+ 
+ 	log_debug("%s: finished @%u redraw", c->name, scene->w->id);
+diff --git a/server-client.c b/server-client.c
+index e7468d2..c869481 100644
+--- a/server-client.c
++++ b/server-client.c
+@@ -494,6 +494,9 @@ server_client_lost(struct client *c)
+ 	c->flags |= CLIENT_DEAD;
+ 
+ 	server_client_clear_overlay(c);
++#ifdef ENABLE_SIXEL
++	image_overlay_clear(c);
++#endif
+ 	status_prompt_clear(c);
+ 	status_message_clear(c);
+ 
+@@ -2236,6 +2239,12 @@ server_client_reset_state(struct client *c)
+ 	flags = (tty->flags & TTY_BLOCK);
+ 	tty->flags &= ~TTY_BLOCK;
+ 
++#ifdef ENABLE_SIXEL
++	/* If blocked, there will be a redraw later and it is drawn then. */
++	if (~flags & TTY_BLOCK)
++		image_overlay_draw(c);
++#endif
++
+ 	/* Get mode from overlay if any, else from screen. */
+ 	if (c->overlay_draw != NULL) {
+ 		if (c->overlay_mode != NULL)
+diff --git a/tmux.1 b/tmux.1
+index b307484..af313f7 100644
+--- a/tmux.1
++++ b/tmux.1
+@@ -1442,6 +1442,41 @@ takes the form
+ and sets an environment variable for the newly created session; it may be
+ specified multiple times.
+ .Tg refresh
++.It Xo Ic overlay\-image
++.Op Fl H Ar rows
++.Op Fl W Ar columns
++.Op Fl t Ar target\-client
++.Ar action
++.Op Ar x y file
++.Xc
++.D1 Pq alias: Ic overlayimage
++Draw an image over
++.Ar target\-client ,
++outside any pane.
++This needs a terminal with SIXEL support.
++.Ar action
++is one of:
++.Bl -tag -width Ds
++.It Ic set
++Show the PNG or SIXEL
++.Ar file
++with its top left corner at column
++.Ar x
++and row
++.Ar y .
++.It Ic animate
++Show the animated GIF
++.Ar file .
++.It Ic clear
++Remove the image.
++.El
++.Pp
++.Fl W
++and
++.Fl H
++give the size of a PNG or GIF image in columns and rows; with only one of them
++the image keeps its shape.
++Transparent parts of the image show the terminal content below.
+ .It Xo Ic refresh\-client
+ .Op Fl cDlLRSU
+ .Op Fl A Ar pane:state
+diff --git a/tmux.h b/tmux.h
+index b577e48..ff04956 100644
+--- a/tmux.h
++++ b/tmux.h
+@@ -77,6 +77,7 @@ struct screen_write_ctx;
+ struct session;
+ 
+ #ifdef ENABLE_SIXEL
++struct image_overlay;
+ struct sixel_image;
+ #endif
+ 
+@@ -2384,6 +2385,10 @@ struct client {
+ 	void			*overlay_data;
+ 	struct event		 overlay_timer;
+ 
++#ifdef ENABLE_SIXEL
++	struct image_overlay	*image_overlay;
++#endif
++
+ 	struct client_files	 files;
+ 	u_int			 source_file_depth;
+ 
+@@ -3019,6 +3024,8 @@ void	tty_cmd_setselection(struct tty *, const struct tty_ctx *);
+ void	tty_cmd_rawstring(struct tty *, const struct tty_ctx *);
+ #ifdef ENABLE_SIXEL
+ void	tty_cmd_sixelimage(struct tty *, const struct tty_ctx *);
++void	tty_draw_overlay_image(struct tty *, const char *, size_t, u_int,
++	    u_int);
+ void	tty_draw_images(struct client *, struct window_pane *);
+ #endif
+ void	tty_cmd_syncstart(struct tty *, const struct tty_ctx *);
+@@ -3285,6 +3292,7 @@ void	alerts_queue(struct window *, int);
+ void	alerts_check_session(struct session *);
+ 
+ /* file.c */
++char	*file_get_path(struct client *, const char *);
+ int	 file_cmp(struct client_file *, struct client_file *);
+ RB_PROTOTYPE(client_files, client_file, entry, file_cmp);
+ struct client_file *file_create_with_peer(struct tmuxpeer *,
+@@ -4268,6 +4276,20 @@ int		 image_check_line(struct screen *, u_int, u_int);
+ int		 image_check_area(struct screen *, u_int, u_int, u_int, u_int);
+ int		 image_scroll_up(struct screen *, u_int);
+ 
++/* image-overlay.c */
++void		 image_overlay_set(struct client *, struct sixel_image **,
++		     u_int *, u_int, u_int, u_int);
++void		 image_overlay_clear(struct client *);
++void		 image_overlay_touch(struct client *, int, int, u_int, u_int);
++void		 image_overlay_draw(struct client *);
++void		 image_overlay_cell_size(struct client *, u_int *, u_int *);
++
++/* image-load.c */
++struct sixel_image *image_load_png(const char *, u_int, u_int, u_int, u_int,
++		     const char **);
++u_int		 image_load_gif(const char *, u_int, u_int, u_int, u_int,
++		     struct sixel_image ***, u_int **, const char **);
++
+ /* image-sixel.c */
+ #define SIXEL_COLOUR_REGISTERS 1024
+ struct sixel_image *sixel_parse(const char *, size_t, u_int, u_int, u_int);
+diff --git a/tty.c b/tty.c
+index cfff512..3efe6cf 100644
+--- a/tty.c
++++ b/tty.c
+@@ -1668,6 +1668,10 @@ tty_write(void (*cmdfn)(struct tty *, const struct tty_ctx *),
+ 				break;
+ 			if (state == 0)
+ 				continue;
++#ifdef ENABLE_SIXEL
++			image_overlay_touch(c, ctx->xoff - (int)ctx->wox,
++			    ctx->yoff - (int)ctx->woy, ctx->sx, ctx->sy);
++#endif
+ 			cmdfn(&c->tty, ctx);
+ 		}
+ 	}
+@@ -1686,6 +1690,20 @@ tty_write_one(void (*cmdfn)(struct tty *, const struct tty_ctx *),
+ }
+ #endif
+ 
++/*
++ * Is there something over the panes? If so the terminal must not be told to
++ * move lines or characters, because that would move it as well.
++ */
++static int
++tty_has_overlay(struct client *c)
++{
++#ifdef ENABLE_SIXEL
++	if (c->image_overlay != NULL)
++		return (1);
++#endif
++	return (c->overlay_check != NULL);
++}
++
+ void
+ tty_cmd_insertcharacter(struct tty *tty, const struct tty_ctx *ctx)
+ {
+@@ -1696,7 +1714,7 @@ tty_cmd_insertcharacter(struct tty *tty, const struct tty_ctx *ctx)
+ 	    tty_fake_bce(tty, &ctx->defaults, ctx->bg) ||
+ 	    (!tty_term_has(tty->term, TTYC_ICH) &&
+ 	    !tty_term_has(tty->term, TTYC_ICH1)) ||
+-	    c->overlay_check != NULL) {
++	    tty_has_overlay(c)) {
+ 		tty_draw_pane(tty, ctx, ctx->ocy);
+ 		return;
+ 	}
+@@ -1718,7 +1736,7 @@ tty_cmd_deletecharacter(struct tty *tty, const struct tty_ctx *ctx)
+ 	    tty_fake_bce(tty, &ctx->defaults, ctx->bg) ||
+ 	    (!tty_term_has(tty->term, TTYC_DCH) &&
+ 	    !tty_term_has(tty->term, TTYC_DCH1)) ||
+-	    c->overlay_check != NULL) {
++	    tty_has_overlay(c)) {
+ 		tty_draw_pane(tty, ctx, ctx->ocy);
+ 		return;
+ 	}
+@@ -1750,7 +1768,7 @@ tty_cmd_insertline(struct tty *tty, const struct tty_ctx *ctx)
+ 	    !tty_term_has(tty->term, TTYC_IL1) ||
+ 	    ctx->sx == 1 ||
+ 	    ctx->sy == 1 ||
+-	    c->overlay_check != NULL) {
++	    tty_has_overlay(c)) {
+ 		tty_redraw_region(tty, ctx);
+ 		return;
+ 	}
+@@ -1777,7 +1795,7 @@ tty_cmd_deleteline(struct tty *tty, const struct tty_ctx *ctx)
+ 	    !tty_term_has(tty->term, TTYC_DL1) ||
+ 	    ctx->sx == 1 ||
+ 	    ctx->sy == 1 ||
+-	    c->overlay_check != NULL) {
++	    tty_has_overlay(c)) {
+ 		tty_redraw_region(tty, ctx);
+ 		return;
+ 	}
+@@ -1834,7 +1852,7 @@ tty_cmd_reverseindex(struct tty *tty, const struct tty_ctx *ctx)
+ 	    !tty_term_has(tty->term, TTYC_RIN)) ||
+ 	    ctx->sx == 1 ||
+ 	    ctx->sy == 1 ||
+-	    c->overlay_check != NULL) {
++	    tty_has_overlay(c)) {
+ 		tty_redraw_region(tty, ctx);
+ 		return;
+ 	}
+@@ -1865,7 +1883,7 @@ tty_cmd_linefeed(struct tty *tty, const struct tty_ctx *ctx)
+ 	    !tty_term_has(tty->term, TTYC_CSR) ||
+ 	    ctx->sx == 1 ||
+ 	    ctx->sy == 1 ||
+-	    c->overlay_check != NULL) {
++	    tty_has_overlay(c)) {
+ 		tty_redraw_region(tty, ctx);
+ 		return;
+ 	}
+@@ -1905,7 +1923,7 @@ tty_cmd_scrollup(struct tty *tty, const struct tty_ctx *ctx)
+ 	    !tty_term_has(tty->term, TTYC_CSR) ||
+ 	    ctx->sx == 1 ||
+ 	    ctx->sy == 1 ||
+-	    c->overlay_check != NULL) {
++	    tty_has_overlay(c)) {
+ 		tty_redraw_region(tty, ctx);
+ 		return;
+ 	}
+@@ -1945,7 +1963,7 @@ tty_cmd_scrolldown(struct tty *tty, const struct tty_ctx *ctx)
+ 	    !tty_term_has(tty->term, TTYC_RIN)) ||
+ 	    ctx->sx == 1 ||
+ 	    ctx->sy == 1 ||
+-	    c->overlay_check != NULL) {
++	    tty_has_overlay(c)) {
+ 		tty_redraw_region(tty, ctx);
+ 		return;
+ 	}
+@@ -2037,7 +2055,7 @@ tty_cmd_alignmenttest(struct tty *tty, const struct tty_ctx *ctx)
+ 	u_int		 i, j;
+ 
+ 	if ((ctx->flags & TTY_CTX_WINDOW_BIGGER) ||
+-	    c->overlay_check != NULL) {
++	    tty_has_overlay(c)) {
+ 		ctx->redraw_cb(ctx);
+ 		return;
+ 	}
+@@ -2237,6 +2255,21 @@ tty_cmd_sixelimage(struct tty *tty, const struct tty_ctx *ctx)
+ 	if (fallback == 0)
+ 		sixel_free(new);
+ }
++
++/* Write an image that is already encoded. */
++void
++tty_draw_overlay_image(struct tty *tty, const char *data, size_t size, u_int x,
++    u_int y)
++{
++	tty_sync_start(tty);
++	tty_region_off(tty);
++	tty_margin_off(tty);
++	tty_cursor(tty, x, y);
++
++	tty->flags |= TTY_NOBLOCK;
++	tty_add(tty, data, size);
++	tty_invalidate(tty);
++}
+ #endif
+ 
+ void
+@@ -2256,7 +2289,8 @@ tty_cmd_syncstart(struct tty *tty, const struct tty_ctx *ctx)
+ 		 * This is a pane. If there is an overlay, always start;
+ 		 * otherwise, only if requested.
+ 		 */
+-		if ((ctx->flags & TTY_CTX_SYNC) || c->overlay_draw != NULL)
++		if ((ctx->flags & TTY_CTX_SYNC) || c->overlay_draw != NULL ||
++		    tty_has_overlay(c))
+ 			tty_sync_start(tty);
+ 	}
+ }
+-- 
+2.50.1 (Apple Git-155)
+

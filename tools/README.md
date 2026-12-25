@@ -5,8 +5,8 @@ Utilities for the `overlay-image` tmux command added by this fork.
 ## overlay-image command
 
 ```
-tmux overlay-image set X Y FILE [-W cols] [-H rows]
-tmux overlay-image animate X Y FILE [-W cols] [-H rows]
+tmux overlay-image [-W cols] [-H rows] set X Y FILE
+tmux overlay-image [-W cols] [-H rows] animate X Y FILE
 tmux overlay-image clear
 ```
 
@@ -29,8 +29,8 @@ python3 png_to_sixel.py input.png [--width PX] [--height PX] > output.six
 
 ### animated_to_sixel.py
 Extracts frames and per-frame durations from an animated image (GIF, WebP,
-APNG) and writes a framed sixel stream consumed by `overlay-image animate`.
-Called automatically by the C command — not normally invoked by hand.
+APNG) and writes a framed sixel stream. tmux does not use it:
+`overlay-image animate` reads GIF files directly.
 
 ```bash
 python3 animated_to_sixel.py input.gif [--width PX] [--height PX]
@@ -47,9 +47,9 @@ python3 generate_example_frames.py
 Ready-to-use spinning arc animation (24 frames, 40ms/frame):
 
 ```bash
-tmux overlay-image animate 5 2 tools/thinking.gif -W 8 -H 4
+tmux overlay-image -W 8 -H 4 animate 5 2 tools/thinking.gif
 ```
 
 ## Requirements
-- giflib 5.x for `animate` (`brew install giflib` or `apt install libgif-dev`)
+- giflib 5.x or 6.x for `animate` (`brew install giflib` or `apt install libgif-dev`)
 - libpng for `set` with PNG (`brew install libpng` or `apt install libpng-dev`)
